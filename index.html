@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebGPU pipeline creation timing</title>
+<pre id="log">Running...
+</pre>
+<script>
+const out = (s) => {
+  document.getElementById('log').textContent += s + '\n';
+};
+// Runs on the page and inside workers. Creates one pipeline per salt; every salt gives new shader source.
+async function run(kinds, salts) {
+  const TYPES = {
+    '2d': ['texture_2d<f32>', 'textureLoad(T,vec2i(0),0)'],
+    '3d': ['texture_3d<f32>', 'textureLoad(T,vec3i(0),0)'],
+    array: ['texture_2d_array<f32>', 'textureLoad(T,vec2i(0),0,0)'],
+    depth: ['texture_depth_2d', 'vec4f(textureLoad(T,vec2i(0),0))'],
+  };
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const times = [];
+  const start = performance.timeOrigin + performance.now();
+  for (const salt of salts) {
+    const decl = kinds.map((k, i) => `@group(0) @binding(${i}) var t${i}: ${TYPES[k][0]};`).join('\n');
+    const sum = kinds.map((k, i) => TYPES[k][1].replace('T', 't' + i)).concat('p').join(' + ');
+    const code = `${decl}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i & 1u) - 0.5, f32(i >> 1u) - 0.5, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return (${sum}) * ${salt}.0; }`;
+    const module = device.createShaderModule({ code });
+    const t = performance.now();
+    await device.createRenderPipelineAsync({
+      layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format: 'rgba8unorm' }] },
+    });
+    times.push(performance.now() - t);
+  }
+  return { start, end: performance.timeOrigin + performance.now(), times };
+}
+const workerSource = `${run}
+onmessage = async (e) => {
+  try { postMessage(await run(e.data.kinds, e.data.salts)); } catch (x) { postMessage({ error: String(x) }); }
+};`;
+let next = 1000 + Math.floor(Math.random() * 500000);
+const take = (n) => Array.from({ length: n }, () => next++);
+const median = (a) => Math.round([...a].sort((x, y) => x - y)[a.length >> 1]);
+
+(async () => {
+  if (!navigator.gpu) throw new Error('WebGPU is not available (it needs a secure context)');
+  out(navigator.userAgent);
+  await run([], take(1));
+  out('\nPer pipeline, one at a time, median of 5 (ms)');
+  const cases = [
+    ['no texture', []], ['one 2d texture', ['2d']], ['four 2d textures', ['2d', '2d', '2d', '2d']],
+    ['2d + 3d', ['2d', '3d']], ['2d + 3d + array + depth', ['2d', '3d', 'array', 'depth']],
+  ];
+  for (const [name, kinds] of cases) out(`  ${name}: ${median((await run(kinds, take(5))).times)}`);
+
+  out('\n16 one-texture pipelines (ms)');
+  const url = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
+  for (const count of [0, 2, 4, 8]) {
+    const salts = take(16);
+    if (!count) {
+      const r = await run(['2d'], salts);
+      out(`  page only: ${Math.round(r.end - r.start)}`);
+      continue;
+    }
+    const workers = Array.from({ length: count }, () => new Worker(url));
+    const t = performance.now();
+    const results = await Promise.all(workers.map((w, i) => new Promise((resolve) => {
+      w.onmessage = (e) => resolve(e.data);
+      w.onerror = (e) => resolve({ error: e.message || 'worker failed' });
+      w.postMessage({ kinds: ['2d'], salts: salts.filter((_, j) => j % count === i) });
+    })));
+    const wall = Math.round(performance.now() - t);
+    workers.forEach((w) => w.terminate());
+    const bad = results.find((r) => r.error);
+    if (bad) { out(`  ${count} workers: ${bad.error}`); continue; }
+    const again = await run(['2d'], salts);
+    out(`  ${count} workers: ${wall} (includes worker start); page then creates the same 16: ${Math.round(again.end - again.start)}`);
+  }
+})().catch((e) => out('error: ' + e.message)).finally(() => {
+  out('done');
+});
+</script>
